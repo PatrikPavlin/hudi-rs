@@ -34,6 +34,7 @@ use crate::file_group::file_slice::FileSlice;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::compaction::{CompactionOperation, CompactionPlan, CompactionStrategy};
 use crate::table::builder::TableBuilder;
+use crate::write::lock::table_key;
 use crate::write::markers::Marker;
 
 /// Result of a compaction.
@@ -85,18 +86,11 @@ fn async_compactions() -> &'static std::sync::Mutex<AsyncCompactions> {
     REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn table_base_path(table: &Table) -> String {
-    table
-        .hudi_configs
-        .get_or_default(crate::config::table::HudiTableConfig::BasePath)
-        .into()
-}
-
-/// The table's entry in the background-compaction registry: its base path,
+/// The table's entry in the background-compaction registry: its [`table_key`],
 /// and its store when that was injected, since handles over different injected
 /// stores at one URI are different tables to their callers.
 fn async_compaction_key(table: &Table) -> String {
-    let base_path = table_base_path(table);
+    let base_path = table_key(table);
     if table.storage.object_store_injected {
         let store = std::sync::Arc::as_ptr(&table.storage.object_store) as *const ();
         format!("{base_path}#{store:p}")
@@ -146,7 +140,7 @@ pub(crate) async fn compact_table(table: &mut Table) -> Result<CompactionResult>
     ensure_mor_merge_supported(table)?;
     // Two compactions of one table would each read the other's pending
     // instant as crashed and roll it back.
-    let _running = CompactionInProgress::acquire(table_base_path(table))?;
+    let _running = CompactionInProgress::acquire(table_key(table))?;
     table.reload_timeline_for_compaction().await?;
     match request_compaction(table).await? {
         Some((instant, slices)) => execute_compaction(table, &instant, slices).await,
@@ -230,7 +224,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         }
         return;
     }
-    if async_compaction_running(&table_base_path(table)) {
+    if async_compaction_running(&table_key(table)) {
         return;
     }
     let key = async_compaction_key(table);
@@ -241,7 +235,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
         .into_iter()
         .chain(table.storage_options())
         .collect();
-    let task_base_path = table_base_path(table);
+    let task_base_path = table_key(table);
     // Options cannot carry an injected store, so the task derives from it.
     let injected = table
         .storage
@@ -1438,6 +1432,28 @@ mod tests {
             data_only(&snapshot(&table).await),
             vec![("a".into(), "sf".into(), 2, 11)]
         );
+    }
+
+    /// One table opened as a path and as a `file://` URL is one table to this
+    /// process: either handle sees and awaits the background compaction.
+    #[tokio::test]
+    async fn test_async_compaction_is_shared_across_spellings_of_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(
+            dir.path(),
+            &[
+                ("hoodie.datasource.compaction.async.enable", "true"),
+                ("hoodie.compact.inline.max.delta.commits", "2"),
+            ],
+        )
+        .await;
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let url = url::Url::from_directory_path(dir.path()).unwrap();
+        let mut other = Table::new(url.as_str()).await.unwrap();
+        let result = other.await_compaction().await.unwrap();
+        assert!(result.is_some(), "the compaction started through the path");
+        assert_eq!(table.await_compaction().await.unwrap(), None);
     }
 
     /// Compaction of a Lance table is refused before it schedules anything, so

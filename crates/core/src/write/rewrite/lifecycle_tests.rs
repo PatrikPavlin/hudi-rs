@@ -1654,11 +1654,10 @@ async fn seeded_table_with(
     table
 }
 
-/// A handle on `dir` as another process opens it: the base path is spelled
-/// as a file URL, so the handle shares neither the in-process lock nor the
-/// completed write count with handles opened on the bare path.
+/// A handle on `dir` as another process opens it: it shares neither the
+/// in-process lock nor the completed write count with the other handles.
 async fn other_process(dir: &std::path::Path) -> Table {
-    Table::new(&format!("file://{}", dir.display()))
+    Table::new_with_options(dir.to_str().unwrap(), [crate::write::lock::OTHER_PROCESS])
         .await
         .unwrap()
 }

@@ -44,11 +44,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::future::BoxFuture;
+use url::Url;
 
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
+use crate::storage::util::parse_uri;
 use crate::table::Table;
 
 const CONCURRENCY_MODE_KEY: &str = "hoodie.write.concurrency.mode";
@@ -79,10 +81,11 @@ pub struct InProcessLockProvider {
 }
 
 impl InProcessLockProvider {
-    /// A provider for the table at `base_path`. Providers for the same path share one lock.
+    /// A provider for the table at `base_path`. Providers for the same path share one lock,
+    /// however the path is spelled: `/tmp/t`, `/tmp/t/` and `file:///tmp/t` are one table.
     pub fn new(base_path: impl Into<String>) -> Self {
         Self {
-            base_path: base_path.into(),
+            base_path: canonical_base_path(base_path.into()),
         }
     }
 
@@ -114,6 +117,40 @@ impl LockProvider for InProcessLockProvider {
     }
 }
 
+/// One text for every spelling of `base_path`: the URL it resolves to, with the symbolic
+/// links of a local directory followed, or `base_path` itself when it is not a valid URI.
+fn canonical_base_path(base_path: String) -> String {
+    let Ok(url) = parse_uri(&base_path) else {
+        return base_path;
+    };
+    url.to_file_path()
+        .ok()
+        .and_then(|path| Url::from_file_path(std::fs::canonicalize(path).ok()?).ok())
+        .unwrap_or(url)
+        .to_string()
+}
+
+/// The table's key in every registry this process keeps per table. Handles opened with
+/// different spellings of one base path get the same key.
+pub(crate) fn table_key(table: &Table) -> String {
+    let key = canonical_base_path(
+        table
+            .hudi_configs
+            .get_or_default(HudiTableConfig::BasePath)
+            .into(),
+    );
+    #[cfg(test)]
+    if table.hudi_configs.contains(OTHER_PROCESS.0) {
+        return format!("{key}#other-process");
+    }
+    key
+}
+
+/// The option that makes a test's handle stand for another process: it shares no per-table
+/// registry with the handles opened without it.
+#[cfg(test)]
+pub(crate) const OTHER_PROCESS: (&str, &str) = ("hoodie.test.other.process", "true");
+
 /// A count of the write instants this process has completed on the table,
 /// moved under the table lock before and after each commit file is put. A
 /// write reads it before it lists the timeline, and finds it moved on at its
@@ -121,25 +158,19 @@ impl LockProvider for InProcessLockProvider {
 /// it, completed an instant its listing may lack.
 pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
     static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
-    let base_path: String = table
-        .hudi_configs
-        .get_or_default(HudiTableConfig::BasePath)
-        .into();
     let registry = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.entry(base_path).or_default().clone()
+    map.entry(table_key(table)).or_default().clone()
 }
 
 /// The lock provider for a table. Always in-process today; later this reads
 /// `hoodie.write.lock.provider` to construct external providers.
 pub(crate) fn lock_provider_for(table: &Table) -> Arc<dyn LockProvider> {
-    let base_path: String = table
-        .hudi_configs
-        .get_or_default(HudiTableConfig::BasePath)
-        .into();
-    Arc::new(InProcessLockProvider::new(base_path))
+    Arc::new(InProcessLockProvider {
+        base_path: table_key(table),
+    })
 }
 
 /// Refuse lock and concurrency settings this writer cannot honor: it takes
@@ -173,4 +204,48 @@ pub(crate) fn ensure_supported_concurrency_options(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn spellings_of_one_base_path_share_a_lock() {
+        for (held, wanted, shared) in [
+            ("/tmp/lock-a/t", "file:///tmp/lock-a/t", true),
+            ("/tmp/lock-b/t", "/tmp/lock-b/t/", true),
+            ("/tmp/lock-c/t", "/tmp/lock-c/x/../t", true),
+            ("/tmp/lock d/t", "file:///tmp/lock%20d/t", true),
+            ("s3://lock-e/t", "s3://lock-e/t/", true),
+            ("/tmp/lock-f/t", "/tmp/lock-f/t2", false),
+            ("s3://lock-g/t", "/lock-g/t", false),
+        ] {
+            let (held_by, wanted_by) = (
+                InProcessLockProvider::new(held),
+                InProcessLockProvider::new(wanted),
+            );
+            let lease = held_by.lock().await.unwrap();
+            assert_eq!(
+                wanted_by.lock().now_or_never().is_none(),
+                shared,
+                "{held} and {wanted}"
+            );
+            drop(lease);
+            assert!(wanted_by.lock().now_or_never().is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symbolic_link_to_a_table_shares_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, link) = (dir.path().join("t"), dir.path().join("link"));
+        std::fs::create_dir(&table).unwrap();
+        std::os::unix::fs::symlink(&table, &link).unwrap();
+        let provider = |path: &std::path::Path| InProcessLockProvider::new(path.to_str().unwrap());
+        let _lease = provider(&table).lock().await.unwrap();
+        assert!(provider(&link).lock().now_or_never().is_none());
+    }
 }
